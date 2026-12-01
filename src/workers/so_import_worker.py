@@ -251,10 +251,10 @@ _NO_SKU_KEY = "(no SKU code, no description)".upper()
 
 def _resolve_valid_lines(
     po_ref: str, lines: list, ref_map: dict[str, str], inactive_skus: set[str] | None = None
-) -> tuple[list[tuple[dict, str]], list[dict], list[dict]]:
+) -> tuple[list[tuple[dict, str]], list[dict], list[dict], list[dict]]:
     """Pre-validate lines against ref_map without touching BC.
 
-    Returns (resolved, skipped, dropped_inactive):
+    Returns (resolved, skipped, dropped_inactive, dropped_duplicate):
       - resolved: [(line, item_no), ...] for lines with a known SKU, a matching item
         reference, and a positive quantity.
       - skipped: [{"sku", "description", "reason", "line"}, ...] for every line left
@@ -273,10 +273,25 @@ def _resolve_valid_lines(
         worker itself had no idea and kept retrying the exact same unresolvable line
         forever, so an order could show "All links resolved — Items 0/0" while
         silently stuck in the buffer for weeks on a line marked inactive long ago.
+      - dropped_duplicate: [{"sku", "description", "line"}, ...] for every line whose
+        (resolved item_no, resolved quantity) pair exactly matches one already kept in
+        `resolved` for this SAME po_ref/pass — i.e. the same SKU at the same quantity
+        appearing more than once in one PO's detail rows (a known Document AI/upstream
+        data-quality issue, not a legitimate repeat order). Both existing_item_nos
+        checks in _create_order/_sync_order_from_cloudsql only ever compare against
+        lines already in BC *before* this pass started — neither updates as new lines
+        get created within the same pass, so two duplicate rows in the same source
+        batch would otherwise both get POSTed, creating a visible duplicate line in
+        BC. Dropped here, never retried (same treatment as dropped_inactive) — a
+        second row at the SAME qty adds no information a human would want re-queued.
+        A second row for the same SKU at a genuinely DIFFERENT quantity is NOT treated
+        as a duplicate — only an exact (item_no, qty) repeat is.
     """
     resolved: list[tuple[dict, str]] = []
     skipped: list[dict] = []
     dropped_inactive: list[dict] = []
+    dropped_duplicate: list[dict] = []
+    seen_item_qty: set[tuple[str, float]] = set()
     inactive_skus = inactive_skus or set()
     for i, line in enumerate(lines, start=1):
         sku_raw: str = (line.get("customerSKUCode") or "").strip()
@@ -323,8 +338,18 @@ def _resolve_valid_lines(
             skipped.append({"sku": sku_raw, "description": desc, "reason": "non_positive_qty", "line": line})
             continue
 
+        dup_key = (item_no, qty)
+        if dup_key in seen_item_qty:
+            logger.warning(
+                f"PO {po_ref} line {i}: duplicate — item={item_no!r} qty={qty!r} already "
+                f"resolved earlier in this same PO — dropping, will never be retried"
+            )
+            dropped_duplicate.append({"sku": sku_raw, "description": desc, "line": line})
+            continue
+        seen_item_qty.add(dup_key)
+
         resolved.append((line, item_no))
-    return resolved, skipped, dropped_inactive
+    return resolved, skipped, dropped_inactive, dropped_duplicate
 
 
 def _apply_sku_overrides(lines: list, sku_overrides: dict[str, dict]) -> None:
@@ -913,7 +938,7 @@ def _create_order(
     # header created in BC (so the PO ref number is visible there), just with no
     # lines — the invalid lines are reported as skipped rather than blocking the
     # whole PO from ever reaching BC.
-    resolved_lines, skipped_lines, dropped_inactive = _resolve_valid_lines(po_ref, lines, ref_map, inactive_skus)
+    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(po_ref, lines, ref_map, inactive_skus)
     unmatched_items: list[dict] = [
         {"sku": s["sku"], "description": s["description"], "reason": s["reason"]}
         for s in skipped_lines if s["reason"] in ("no_item_reference", "item_not_matched")
@@ -1034,6 +1059,7 @@ def _create_order(
         "unmatched_items": unmatched_items,
         "order_locked_reason": order_locked_reason,
         "dropped_inactive_count": len(dropped_inactive),
+        "dropped_duplicate_count": len(dropped_duplicate),
         "line_issues": line_issues,
     }
 
@@ -1343,7 +1369,7 @@ def _sync_order_from_cloudsql(
 
     detail_rows = gcp_api_client.fetch_customerpouldetailbq(po_ref)
     _apply_sku_overrides(detail_rows, sku_overrides or {})
-    resolved_lines, skipped_lines, dropped_inactive = _resolve_valid_lines(po_ref, detail_rows, ref_map, inactive_skus)
+    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(po_ref, detail_rows, ref_map, inactive_skus)
 
     lines_created = 0
     already_present = 0
@@ -1420,10 +1446,12 @@ def _sync_order_from_cloudsql(
             order_no, order_locked_reason, buf_id, None, None,
         )
     elif remaining_lines:
-        dropped_note = (
-            f" ({len(dropped_inactive)} line(s) excluded — marked inactive on /reconcile, never retried)"
-            if dropped_inactive else ""
-        )
+        dropped_bits = []
+        if dropped_inactive:
+            dropped_bits.append(f"{len(dropped_inactive)} marked inactive on /reconcile")
+        if dropped_duplicate:
+            dropped_bits.append(f"{len(dropped_duplicate)} duplicate SKU+qty within this PO")
+        dropped_note = f" ({', '.join(dropped_bits)} — never retried)" if dropped_bits else ""
         issues_note = f" — {'; '.join(line_issues)}" if line_issues else ""
         so_buffer.save_failed_order(
             poul_header, remaining_lines, company, src_company,
@@ -1461,6 +1489,7 @@ def _sync_order_from_cloudsql(
         "lines_skipped": lines_skipped,
         "remaining_lines": len(remaining_lines),
         "dropped_inactive_count": len(dropped_inactive),
+        "dropped_duplicate_count": len(dropped_duplicate),
     }
 
 
@@ -1873,8 +1902,8 @@ def _run_backfill_from_cloudsql(
                     )
                 elif result["remaining_lines"]:
                     dropped_note = (
-                        f" ({result['dropped_inactive_count']} line(s) excluded — marked inactive on /reconcile, never retried)"
-                        if result.get("dropped_inactive_count") else ""
+                        f" ({result['dropped_inactive_count']} inactive + {result.get('dropped_duplicate_count', 0)} duplicate line(s) excluded, never retried)"
+                        if result.get("dropped_inactive_count") or result.get("dropped_duplicate_count") else ""
                     )
                     issues_note = (
                         f" — {'; '.join(result['line_issues'])}" if result.get("line_issues") else ""
@@ -2079,8 +2108,8 @@ def _process_one_order(
             return {"kind": "success", "result": result}
 
         dropped_note = (
-            f" ({result['dropped_inactive_count']} line(s) excluded — marked inactive on /reconcile, never retried)"
-            if result.get("dropped_inactive_count") else ""
+            f" ({result['dropped_inactive_count']} inactive + {result.get('dropped_duplicate_count', 0)} duplicate line(s) excluded, never retried)"
+            if result.get("dropped_inactive_count") or result.get("dropped_duplicate_count") else ""
         )
         if result["remaining_lines"]:
             # Header exists in BC but some lines still aren't — keep (or create) the
