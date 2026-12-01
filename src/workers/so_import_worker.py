@@ -1542,9 +1542,22 @@ def _run_sync_from_cloudsql(
 
     # Overrides aren't scoped per BC company (so_buffer_service.save_override keys
     # purely by raw SKU/branch/customer text), so one fetch covers every company below.
-    sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
-    inactive_skus = so_buffer_overrides.fetch_inactive_skus()
-    uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    # Optional resolution aids -- degrade to empty on failure, never abort the run.
+    try:
+        sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO sync: fetch_sku_item_overrides failed — proceeding with no SKU overrides: {e}")
+        sku_overrides = {}
+    try:
+        inactive_skus = so_buffer_overrides.fetch_inactive_skus()
+    except Exception as e:
+        logger.warning(f"POUL SO sync: fetch_inactive_skus failed — proceeding with no inactive-SKU exclusions: {e}")
+        inactive_skus = set()
+    try:
+        uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO sync: fetch_uom_overrides failed — proceeding with no UOM overrides: {e}")
+        uom_overrides = {}
 
     for company in companies:
         try:
@@ -1803,11 +1816,36 @@ def _run_backfill_from_cloudsql(
 
     # Overrides aren't scoped per BC company (so_buffer_service.save_override keys
     # purely by raw SKU/branch/customer text), so one fetch covers every company below.
-    sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
-    inactive_skus = so_buffer_overrides.fetch_inactive_skus()
-    branch_overrides = so_buffer_overrides.fetch_branch_overrides()
-    customer_overrides = so_buffer_overrides.fetch_customer_overrides()
-    uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    # Each is an OPTIONAL resolution aid -- _create_order falls through to automatic
+    # matching when one is unavailable -- so a failed fetch here must degrade to
+    # empty, never abort this whole run the way bc_direct_handoff.py's caller
+    # silently swallows an uncaught exception with no automatic retry (the same
+    # single-point-of-failure class the live aiLookupNames 403 exposed elsewhere).
+    try:
+        sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO backfill: fetch_sku_item_overrides failed — proceeding with no SKU overrides: {e}")
+        sku_overrides = {}
+    try:
+        inactive_skus = so_buffer_overrides.fetch_inactive_skus()
+    except Exception as e:
+        logger.warning(f"POUL SO backfill: fetch_inactive_skus failed — proceeding with no inactive-SKU exclusions: {e}")
+        inactive_skus = set()
+    try:
+        branch_overrides = so_buffer_overrides.fetch_branch_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO backfill: fetch_branch_overrides failed — proceeding with no branch overrides: {e}")
+        branch_overrides = {}
+    try:
+        customer_overrides = so_buffer_overrides.fetch_customer_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO backfill: fetch_customer_overrides failed — proceeding with no customer overrides: {e}")
+        customer_overrides = {}
+    try:
+        uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO backfill: fetch_uom_overrides failed — proceeding with no UOM overrides: {e}")
+        uom_overrides = {}
 
     successes: list[dict] = []
     errors: list[dict] = []
@@ -2312,7 +2350,18 @@ def _run_batch(
     # throws away anyway (it only ever reads customerBranchCode/lookUpCode). Customer/
     # CustomerBranch rows are fetched fresh once per pass, same as every override fetch
     # above — never cached stale from a previous run.
-    active_customers = sbic_db.fetch_active_customers()
+    # Every fetch below this point is an OPTIONAL resolution aid (structured branch
+    # match, saved overrides) -- _create_order already falls through to its other
+    # tiers when one is unavailable. None of them may abort the whole batch the way
+    # ship_tos/item_refs above do (the live 403 that motivated splitting out
+    # fetch_ai_lookup_names applies equally here: an unguarded Firestore/MSSQL read
+    # failing here used to kill every PO in this run, with bc_direct_handoff.py's own
+    # caller swallowing the resulting exception and never retrying automatically).
+    try:
+        active_customers = sbic_db.fetch_active_customers()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_active_customers failed — skipping the structured CustomerBranch match tier: {e}")
+        active_customers = []
     customer_id_by_order: dict[int, int] = {}
     seen_customer_ids: set[int] = set()
     for i, order_item in enumerate(all_orders):
@@ -2321,7 +2370,11 @@ def _run_batch(
         if customer_id is not None:
             customer_id_by_order[i] = customer_id
             seen_customer_ids.add(customer_id)
-    all_branches = sbic_db.fetch_customer_branches(list(seen_customer_ids)) if seen_customer_ids else []
+    try:
+        all_branches = sbic_db.fetch_customer_branches(list(seen_customer_ids)) if seen_customer_ids else []
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_customer_branches failed — skipping the structured CustomerBranch match tier: {e}")
+        all_branches = []
     branch_code_by_id: dict[int, str] = {}
     for i, order_item in enumerate(all_orders):
         customer_id = customer_id_by_order.get(i)
@@ -2342,11 +2395,31 @@ def _run_batch(
     # rather than relying on that prior patch, covers both gaps — a linked item/branch/
     # customer takes effect whether the order is still being linked up or has already
     # reached BC once (branch/customer are read inside _create_order, below).
-    sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
-    inactive_skus = so_buffer_overrides.fetch_inactive_skus()
-    branch_overrides = so_buffer_overrides.fetch_branch_overrides()
-    customer_overrides = so_buffer_overrides.fetch_customer_overrides()
-    uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    try:
+        sku_overrides = so_buffer_overrides.fetch_sku_item_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_sku_item_overrides failed — proceeding with no SKU overrides: {e}")
+        sku_overrides = {}
+    try:
+        inactive_skus = so_buffer_overrides.fetch_inactive_skus()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_inactive_skus failed — proceeding with no inactive-SKU exclusions: {e}")
+        inactive_skus = set()
+    try:
+        branch_overrides = so_buffer_overrides.fetch_branch_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_branch_overrides failed — proceeding with no branch overrides: {e}")
+        branch_overrides = {}
+    try:
+        customer_overrides = so_buffer_overrides.fetch_customer_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_customer_overrides failed — proceeding with no customer overrides: {e}")
+        customer_overrides = {}
+    try:
+        uom_overrides = so_buffer_overrides.fetch_uom_overrides()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_uom_overrides failed — proceeding with no UOM overrides: {e}")
+        uom_overrides = {}
     for order_item in all_orders:
         _apply_sku_overrides(order_item["lines"], sku_overrides)
 
