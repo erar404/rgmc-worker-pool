@@ -1788,10 +1788,20 @@ def _run_backfill_from_cloudsql(
         try:
             ship_tos = bc_client.fetch_ship_to_addresses(company)
             item_refs = bc_client.fetch_item_references(company)
-            ai_lookup_names = bc_client.fetch_ai_lookup_names(company)
         except Exception as e:
             logger.error(f"POUL SO backfill: pre-fetch failed (company={company!r}): {e}")
             continue
+        # AI Lookup Names is an optional fast-path tier (see _create_order) -- a
+        # failure here (e.g. BC's custom API not yet permissioned for this endpoint)
+        # must never abort the whole backfill the way ship_tos/item_refs above do.
+        try:
+            ai_lookup_names = bc_client.fetch_ai_lookup_names(company)
+        except Exception as e:
+            logger.warning(
+                f"POUL SO backfill: fetch_ai_lookup_names failed (company={company!r}) — "
+                f"disabling the AI Lookup Names tier for this company: {e}"
+            )
+            ai_lookup_names = []
         ship_to_by_code, ship_to_by_lookup_code, ship_to_by_legacy_code, ship_to_by_customer = _build_ship_to_maps(ship_tos)
         ref_map: dict[str, str] = _build_ref_map(item_refs)
         ai_lookup_name_map = _build_ai_lookup_name_map(ai_lookup_names)
@@ -2181,7 +2191,6 @@ def _run_batch(
     try:
         ship_tos = bc_client.fetch_ship_to_addresses(company)
         item_refs = bc_client.fetch_item_references(company)
-        ai_lookup_names = bc_client.fetch_ai_lookup_names(company)
     except Exception as e:
         err_str = str(e)
         logger.error(f"POUL SO pre-fetch failed (company={company!r}): {e}")
@@ -2194,6 +2203,21 @@ def _run_batch(
             extra_recipients=extra_recipients,
         )
         return True, dict(_EMPTY_SUMMARY)
+
+    # AI Lookup Names is an optional fast-path tier (see _create_order) -- a failure
+    # here (e.g. BC's custom API not yet permissioned for this endpoint, the live
+    # 403 that motivated this split) must never abort the whole batch the way
+    # ship_tos/item_refs above do. It degrades to an empty map instead, same as
+    # "customer not found in AI Lookup Names" -- every caller already falls through
+    # to the existing resolution cascade unchanged.
+    try:
+        ai_lookup_names = bc_client.fetch_ai_lookup_names(company)
+    except Exception as e:
+        logger.warning(
+            f"POUL SO: fetch_ai_lookup_names failed (company={company!r}) — "
+            f"disabling the AI Lookup Names tier for this batch: {e}"
+        )
+        ai_lookup_names = []
 
     ship_to_by_code, ship_to_by_lookup_code, ship_to_by_legacy_code, ship_to_by_customer = _build_ship_to_maps(ship_tos)
     ref_map: dict[str, str] = _build_ref_map(item_refs)
