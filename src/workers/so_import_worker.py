@@ -2273,6 +2273,34 @@ def _run_batch(
             "so_number": buf_data.get("so_number"),
         })
 
+    # De-dupe by po_ref_number BEFORE any concurrent processing below. fresh_orders
+    # and the buffer can legitimately both carry the SAME PO ref at once (e.g. this
+    # exact PO arrives again as a fresh inbound message while an earlier failed
+    # attempt for it is still sitting in the buffer). _create_order's own
+    # existing-order check (the externalDocumentNo lookup under "Defensive fresh
+    # check" above) only protects against two SEPARATE _run_batch calls racing each
+    # other — Pub/Sub delivers one message at a time to this worker (FlowControl
+    # max_messages=1), so that can't happen. It does NOT protect against two entries
+    # for the same po_ref inside ONE _run_batch call: both would hit the
+    # ThreadPoolExecutor below on separate threads, both could run that same
+    # existing-order check at the same instant, both see "no order yet", and both
+    # create a duplicate header. Keep exactly one entry per po_ref — the buffered one
+    # if there is one (it may carry a resolved override a bare fresh message
+    # wouldn't), else the fresh one.
+    _seen_po_refs: dict[str, int] = {}
+    _deduped_orders: list[dict] = []
+    for order_item in all_orders:
+        po_ref = order_item["header"].get("poRefNumber")
+        if po_ref and po_ref in _seen_po_refs:
+            existing_idx = _seen_po_refs[po_ref]
+            if order_item.get("_buf_id") and not _deduped_orders[existing_idx].get("_buf_id"):
+                _deduped_orders[existing_idx] = order_item
+            continue
+        if po_ref:
+            _seen_po_refs[po_ref] = len(_deduped_orders)
+        _deduped_orders.append(order_item)
+    all_orders = _deduped_orders
+
     # customerBranchId never travels through the BigQuery bridge's Pub/Sub message
     # (mappings_bridge.py only ever maps customerBranchName/customerBranchLookUpCode,
     # never the numeric FK) — resolved here directly from that raw customerName/
