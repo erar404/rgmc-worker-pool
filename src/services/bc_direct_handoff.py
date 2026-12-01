@@ -384,7 +384,17 @@ def run_direct_bc_handoff(engine, header_table: pandas.DataFrame, detail_table: 
 
     with engine.begin() as connection:
         po_refs = [str(h.get("poRefNumber") or "").strip().upper() for h in headers]
-        headers = [_resolve_header(connection, h) for h in headers]
+        # One bad row (unexpected data shape, encoding quirk) must never roll back the
+        # WHOLE batch's MSSQL promotion within this one transaction -- skip just that
+        # PO and keep going, instead of silently stranding every other PO in this same
+        # upload until a human notices and manually retriggers the whole file.
+        resolved_headers = []
+        for h in headers:
+            try:
+                resolved_headers.append(_resolve_header(connection, h))
+            except Exception as e:
+                logger.error(f"bc_direct_handoff: _resolve_header failed for PO {h.get('poRefNumber')!r} — skipping just this PO: {e}")
+        headers = resolved_headers
 
         existing = _existing_customer_po_refs(connection, po_refs)
         headers = [h for h in headers if (h["customerId"], h["poRefNumber"].strip().upper()) not in existing]
@@ -394,7 +404,11 @@ def run_direct_bc_handoff(engine, header_table: pandas.DataFrame, detail_table: 
         for h in headers:
             po_ref = h["poRefNumber"].strip().upper()
             for d in details_by_ref.get(po_ref, []):
-                sku_id, product_id = _resolve_detail_sku(connection, h["customerId"], d.get("customerSKUCode"))
+                try:
+                    sku_id, product_id = _resolve_detail_sku(connection, h["customerId"], d.get("customerSKUCode"))
+                except Exception as e:
+                    logger.error(f"bc_direct_handoff: _resolve_detail_sku failed for PO {po_ref!r} SKU {d.get('customerSKUCode')!r} — leaving unresolved: {e}")
+                    sku_id, product_id = -1, -1
                 d["skuId"] = sku_id
                 d["productId"] = product_id
 
