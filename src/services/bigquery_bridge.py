@@ -547,19 +547,28 @@ class BigqueryBridge(object):
         """Same dash-bracketed section format __build_summary's INSERT SUMMARY/
         DUPLICATES SKIPPED use, for run_direct_bc_handoff's own result -- separates
         "landed in CustomerPOUL (MSSQL)" from "actually reached Business Central"
-        instead of dumping the raw {"status", "message", "inserted", "sent_to_bc"}
+        instead of dumping the raw {"status", "message", "inserted", "sweep_summary"}
         dict as one unreadable line (send_mail.py's own section renderer then turns
-        this into a labeled card, same as every other section here)."""
+        this into a labeled card, same as every other section here).
+
+        sweep_summary (not a per-ref list -- see run_direct_bc_handoff's own
+        docstring) covers both this run's own new rows AND any straggler from a
+        recent prior run that still had no BC order, since the function now always
+        re-sweeps recent create_by=bc_direct_handoff history instead of only ever
+        attempting this run's own batch."""
         sep = "-" * 55
         inserted = result.get("inserted", [])
-        sent_to_bc = result.get("sent_to_bc", [])
+        sweep = result.get("sweep_summary") or {}
         lines = [f"\n{sep}", "DIRECT BC HANDOFF", sep]
         lines.append(f"  Inserted into CustomerPOUL (MSSQL) : {len(inserted)}")
         for ref in inserted:
             lines.append(f"    - {ref}")
-        lines.append(f"  Sent to Business Central (BC)      : {len(sent_to_bc)}")
-        for ref in sent_to_bc:
-            lines.append(f"    - {ref}")
+        lines.append(
+            f"  BC sweep (this run + recent stragglers) : "
+            f"created={sweep.get('orders_created', 0)} "
+            f"already_in_bc={sweep.get('orders_skipped_existing', 0)} "
+            f"failed={sweep.get('orders_failed', 0)}"
+        )
         lines.append(sep)
         return "\n".join(lines)
 

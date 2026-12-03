@@ -52,6 +52,14 @@ _NULL_DATE = date(1900, 1, 1)
 _NULL_DATE_ALT = date(1900, 1, 2)  # BigQuery has served both sentinels historically
 _PUREGOLD_CUSTOMER_ID = 670
 
+# How far back the end-of-run sweep below re-checks for straggler POs (see
+# run_direct_bc_handoff) -- bounded so re-sweeping on every bridge run stays a cheap
+# per-PO BC existence check (_run_backfill_from_cloudsql already skips anything with a
+# BC order) instead of rescanning this path's entire history every time.
+# shortcut: fixed window, not a "since last successful sweep" cursor -- widen this (or
+# add a cursor) if a gap is ever found sitting unresolved longer than this.
+_SWEEP_LOOKBACK_DAYS = 3
+
 # Same fixed branch overrides tr_CustomerPOBQ hardcodes -- keep these two lists in sync.
 _FIXED_BRANCH_BY_CUSTOMER_ID = {
     16: 547,     # Landmark Trinoma
@@ -369,7 +377,23 @@ def run_direct_bc_handoff(engine, header_table: pandas.DataFrame, detail_table: 
     engine: the SAME SQLAlchemy engine bigquery_bridge.py already holds open
     (self.__mssql_engine) -- no second MSSQL connection is created.
 
-    Returns {"status", "message", "inserted": [po_ref, ...], "sent_to_bc": [po_ref, ...]}.
+    Every call also sweeps the last _SWEEP_LOOKBACK_DAYS of create_by=_CREATE_BY
+    CustomerPOUL rows for this company and re-attempts any that still have no BC
+    order -- not just this run's own newly-inserted refs. Without this, a PO whose
+    header lands here but whose detail lines arrive in a LATER, separate upload (so
+    details_by_ref has nothing for it this run), or whose header already existed from
+    an earlier partial attempt (so _existing_customer_po_refs drops it from `headers`
+    before it's ever considered for BC), is never reconsidered again by anything --
+    this is the only code path that ever sends a bc_direct_handoff-inserted row to BC.
+    Confirmed live 2026-12-03: 3 POs (one with zero detail rows ever inserted, two
+    whose detail rows landed ~3h after their header) sat with good, fully-resolved
+    MSSQL data and no BC order, no so_buffer doc, and no error anywhere, until manually
+    retriggered via the Handoff History tab's "Retrigger BC only". The sweep is a plain
+    re-run of _run_backfill_from_cloudsql with no po_ref_numbers filter, which already
+    skips anything that already has a BC order -- safe and idempotent to repeat on
+    every bridge invocation.
+
+    Returns {"status", "message", "inserted": [po_ref, ...], "sweep_summary": {...}}.
     Never raises for an expected (empty-batch) case; the caller is responsible for
     catching anything unexpected so this can never block __insert_dataframes's own
     CustomerPOULBQ path.
@@ -398,41 +422,40 @@ def run_direct_bc_handoff(engine, header_table: pandas.DataFrame, detail_table: 
 
         existing = _existing_customer_po_refs(connection, po_refs)
         headers = [h for h in headers if (h["customerId"], h["poRefNumber"].strip().upper()) not in existing]
-        if not headers:
-            return {"status": "success", "message": "Already in CustomerPOUL.", "inserted": [], "sent_to_bc": []}
 
-        for h in headers:
-            po_ref = h["poRefNumber"].strip().upper()
-            for d in details_by_ref.get(po_ref, []):
-                try:
-                    sku_id, product_id = _resolve_detail_sku(connection, h["customerId"], d.get("customerSKUCode"))
-                except Exception as e:
-                    logger.error(f"bc_direct_handoff: _resolve_detail_sku failed for PO {po_ref!r} SKU {d.get('customerSKUCode')!r} — leaving unresolved: {e}")
-                    sku_id, product_id = -1, -1
-                d["skuId"] = sku_id
-                d["productId"] = product_id
+        inserted_refs: list[str] = []
+        if headers:
+            for h in headers:
+                po_ref = h["poRefNumber"].strip().upper()
+                for d in details_by_ref.get(po_ref, []):
+                    try:
+                        sku_id, product_id = _resolve_detail_sku(connection, h["customerId"], d.get("customerSKUCode"))
+                    except Exception as e:
+                        logger.error(f"bc_direct_handoff: _resolve_detail_sku failed for PO {po_ref!r} SKU {d.get('customerSKUCode')!r} — leaving unresolved: {e}")
+                        sku_id, product_id = -1, -1
+                    d["skuId"] = sku_id
+                    d["productId"] = product_id
 
-        inserted_refs = _insert(connection, headers, details_by_ref)
+            inserted_refs = _insert(connection, headers, details_by_ref)
 
-    bc_valid_refs = [
-        h["poRefNumber"].strip().upper() for h in headers
-        if h["bcValid"] and details_by_ref.get(h["poRefNumber"].strip().upper())
-    ]
+    # Unconditional, not gated on this run's own inserted_refs -- see this function's
+    # own docstring for why a batch-scoped-only send silently stranded POs whose
+    # header already existed (so `headers` above came back empty) or whose details
+    # arrived too late to be bc_valid THIS run. Imported here, not at module level:
+    # so_import_worker.py is a worker module, and this keeps bc_direct_handoff.py
+    # importable (e.g. for a unit test) without pulling in that module's own
+    # BC-client/Firestore setup unless this path actually has something to send.
+    from src.workers.so_import_worker import _run_backfill_from_cloudsql
 
-    sent_to_bc: list[str] = []
-    if bc_valid_refs:
-        # Imported here, not at module level: so_import_worker.py is a worker module,
-        # and this keeps bc_direct_handoff.py importable (e.g. for a unit test) without
-        # pulling in that module's own BC-client/Firestore setup unless this path
-        # actually has something to send.
-        from src.workers.so_import_worker import _run_backfill_from_cloudsql
-
-        _run_backfill_from_cloudsql(["SBIC"], create_by=_CREATE_BY, po_ref_numbers=bc_valid_refs)
-        sent_to_bc = bc_valid_refs
+    sweep_date_from = (date.today() - timedelta(days=_SWEEP_LOOKBACK_DAYS)).isoformat()
+    _ok, sweep_summary = _run_backfill_from_cloudsql(["SBIC"], create_by=_CREATE_BY, date_from=sweep_date_from)
 
     return {
         "status": "success",
-        "message": f"Inserted {len(inserted_refs)} PO(s) into CustomerPOUL, sent {len(sent_to_bc)} to BC.",
+        "message": (
+            f"Inserted {len(inserted_refs)} PO(s) into CustomerPOUL. "
+            f"BC sweep (create_by={_CREATE_BY!r}, last {_SWEEP_LOOKBACK_DAYS}d): {sweep_summary}."
+        ),
         "inserted": inserted_refs,
-        "sent_to_bc": sent_to_bc,
+        "sweep_summary": sweep_summary,
     }
