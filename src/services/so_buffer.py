@@ -40,6 +40,31 @@ def _doc_id(header: dict) -> str:
     return str(header.get("poRefNumber", "unknown")).replace("/", "_").replace(".", "_")
 
 
+def _classify_destination(company_name: str | None) -> str:
+    """"bc" / "mssql_only" / "unknown" for a raw companyName, via the SAME keyword
+    match config.BC_HANDOFF_COMPANY_MAP itself uses to decide bc_valid (see
+    bc_direct_handoff._resolve_company) -- that map is the single source of truth
+    for whether a company's POs can ever reach Business Central at all (e.g. MTC has
+    no BC company configured, so its POs are "mssql_only" forever regardless of how
+    well their SKU/branch/customer links resolve). Stamped onto every buffer doc at
+    save time so a consumer (e.g. sbic-manual-trigger-page's Buffer tab) can read
+    this instantly instead of re-deriving it via a live BigQuery lookup per PO.
+
+    Duplicated here rather than importing bc_direct_handoff (a separate, pandas/
+    sqlalchemy-heavy module this lean Firestore-only service has no other reason to
+    pull in) -- same "small company-keyword table, separate repos/services" duplication
+    convention already used elsewhere (see core.ai_lookup's docstring in
+    sbic-manual-trigger-page). Reads config.BC_HANDOFF_COMPANY_MAP directly, so it
+    never drifts from the actual routing rule even though the matching logic itself
+    is copied.
+    """
+    company_upper = (company_name or "").upper()
+    for keyword, entry in config.BC_HANDOFF_COMPANY_MAP.items():
+        if keyword in company_upper:
+            return "bc" if entry["bc_valid"] else "mssql_only"
+    return "unknown"
+
+
 def save_failed_order(
     header: dict,
     lines: list,
@@ -88,6 +113,11 @@ def save_failed_order(
             "last_error": error,
             "failed_at": datetime.now(timezone.utc),
             "attempt_count": attempt_count,
+            # header.companyName is the raw, as-uploaded text (not always reliable —
+            # see _classify_destination's own docstring) -- re-stamped on every save
+            # (not just the first) so a header correction upstream is reflected here
+            # too, instead of freezing whatever the first failed attempt happened to see.
+            "destination": _classify_destination(header.get("companyName")),
         }
         if resolved_so_number:
             payload["so_number"] = resolved_so_number
