@@ -161,3 +161,28 @@ def fetch_inactive_skus() -> set[str]:
     except Exception as exc:
         logger.warning(f"so_buffer_overrides: fetch_inactive_skus failed — continuing without exclusions: {exc}")
         return set()
+
+
+_INACTIVE_POS_COLLECTION = f"so_buffer_inactive_pos_{config.GCP_ENV.lower()}"
+
+
+def fetch_inactive_pos() -> set[str]:
+    """Return the set of whole PO ref numbers a human has marked inactive on
+    /reconcile (rgmc-bc-api's mark_po_inactive) — e.g. a PO whose true origin
+    company (Manila Taste Curators / MTC) has no BC company configured at all, so
+    it can never become a real BC Sales Order regardless of how well its SKU/
+    branch/customer dimensions resolve.
+
+    Coarser than fetch_inactive_skus: every buffer-consuming entry point
+    (_run_batch, _sync_order_from_cloudsql/_run_sync_from_cloudsql,
+    _run_backfill_from_cloudsql, the poul-so-reprocess-buffer handler) should skip
+    a PO in this set entirely — before even fetching its lines or attempting any
+    BC call — the same "never retried, never re-buffered" treatment
+    _resolve_valid_lines already gives an individual inactive SKU, just one level up.
+    """
+    try:
+        docs = _client().collection(_INACTIVE_POS_COLLECTION).stream()
+        return {(doc.to_dict() or {}).get("po_ref", "").strip().upper() for doc in docs} - {""}
+    except Exception as exc:
+        logger.warning(f"so_buffer_overrides: fetch_inactive_pos failed — continuing without exclusions: {exc}")
+        return set()

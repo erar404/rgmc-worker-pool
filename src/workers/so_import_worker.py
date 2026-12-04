@@ -2303,7 +2303,22 @@ def _run_batch(
         }
         for o in fresh_orders
     ]
+    # Whole-PO exclusion (coarser than the per-line inactive_skus filter further
+    # below, which only ever drops individual lines from an order that's still
+    # otherwise retried) -- a PO marked inactive on /reconcile (e.g. one whose true
+    # origin is MTC, which has no BC company configured at all) is dropped here,
+    # before it ever re-enters _create_order/BC at all, same "never retried, never
+    # re-buffered" treatment an inactive SKU line already gets.
+    try:
+        inactive_pos = so_buffer_overrides.fetch_inactive_pos()
+    except Exception as e:
+        logger.warning(f"POUL SO: fetch_inactive_pos failed — proceeding with no inactive-PO exclusions: {e}")
+        inactive_pos = set()
     for buf_doc_id, buf_data in so_buffer.get_buffered_orders(company):
+        po_ref = (buf_data.get("header") or {}).get("poRefNumber", "")
+        if po_ref.strip().upper() in inactive_pos:
+            logger.info(f"POUL SO: PO {po_ref!r} is marked inactive on /reconcile — skipping, will never be retried")
+            continue
         all_orders.append({
             "header": buf_data.get("header", {}),
             "lines": buf_data.get("lines", []),
