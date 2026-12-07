@@ -153,31 +153,36 @@ def _safe_float(val) -> float:
         return 0.0
 
 
-def _resolve_line_qty(line: dict) -> float:
-    """The real order quantity for one line, picking the UOM-implied field first
-    (poQtyPcs for a PCS unit, else poQty) and falling back to the other field when
-    that one is non-positive.
+def _resolve_uom_field(line: dict, pcs: bool, pcs_key: str, std_key: str) -> float:
+    """Picks the UOM-implied field first, falling back to the other field when that
+    one is non-positive — CustomerPOULDetailBQ (Cloud SQL) can carry a line's real
+    value in the "wrong" field relative to its own unitOfMeasurement label.
 
-    Needed because CustomerPOULDetailBQ (Cloud SQL) can carry the real quantity in
-    the "wrong" field relative to its own unitOfMeasurement label — confirmed live
-    2026-10-02 against CustomerPOULDetail (the clean, non-Document-AI table for the
-    same PO): CustomerPOULDetailBQ had poQty=0/poQtyPcs=288/uom="Cases" for a line
-    whose CustomerPOULDetail counterpart has the unambiguous poQty=288 (no uom/pcs
-    split at all). Traced as far as this repo can see: the swap is already present in
-    BigQuery's int_document_ai_detail (Document AI's OCR extraction, built by a dbt
-    model outside any of these repos), not introduced by rgmc-gcp-api's bridge, whose
-    own column rename is a straightforward 1:1 po_qty->poQty / po_qty_pcs->poQtyPcs.
-    Rejecting the line outright in that case would silently drop an otherwise fully-
-    and correctly-linked line forever — this still trusts the UOM label for which
-    unit code/price to submit (see _build_line_payload), just not which physical
-    field the quantity landed in.
+    Confirmed live 2026-10-02 (quantity) against CustomerPOULDetail (the clean,
+    non-Document-AI table for the same PO): CustomerPOULDetailBQ had
+    poQty=0/poQtyPcs=288/uom="Cases" for a line whose CustomerPOULDetail counterpart
+    has the unambiguous poQty=288 (no uom/pcs split at all). Confirmed live again
+    2026-12-07 (price) on PO 1290906: uom="Cases" with netPrice=0/netPricePcs=504 —
+    same swap, different column. Traced as far as this repo can see: the swap is
+    already present in BigQuery's int_document_ai_detail (Document AI's OCR
+    extraction, built by a dbt model outside any of these repos), not introduced by
+    rgmc-gcp-api's bridge, whose own column rename is a straightforward 1:1
+    po_qty->poQty / po_qty_pcs->poQtyPcs (ditto price). Rejecting the line outright
+    in that case would silently drop an otherwise fully- and correctly-linked line
+    forever — this still trusts the UOM label for which unit code to submit (see
+    _build_line_payload), just not which physical field the value landed in.
     """
-    uom_raw = line.get("unitOfMeasurement") or ""
-    pcs = _is_pcs(uom_raw)
-    primary = _safe_float(line.get("poQtyPcs") if pcs else line.get("poQty"))
+    primary = _safe_float(line.get(pcs_key) if pcs else line.get(std_key))
     if primary > 0:
         return primary
-    return _safe_float(line.get("poQty") if pcs else line.get("poQtyPcs"))
+    return _safe_float(line.get(std_key) if pcs else line.get(pcs_key))
+
+
+def _resolve_line_qty(line: dict) -> float:
+    """The real order quantity for one line — see _resolve_uom_field."""
+    uom_raw = line.get("unitOfMeasurement") or ""
+    pcs = _is_pcs(uom_raw)
+    return _resolve_uom_field(line, pcs, "poQtyPcs", "poQty")
 
 
 _SUBMITTED_BY = "SBIC AI Uploading"
@@ -214,8 +219,8 @@ def _build_line_payload(
     # Net price (post-discount) is the real basis for what BC should charge — unit
     # price alone ignores whatever discount Document AI also extracted. Falls back to
     # unit price when net price is 0 (not every PO has a net price extracted).
-    net_price = _safe_float(line.get("netPricePcs") if pcs else line.get("netPrice"))
-    unit_price = net_price or _safe_float(line.get("unitPricePcs") if pcs else line.get("unitPrice"))
+    net_price = _resolve_uom_field(line, pcs, "netPricePcs", "netPrice")
+    unit_price = net_price or _resolve_uom_field(line, pcs, "unitPricePcs", "unitPrice")
     # A saved /reconcile "Unit of Measure" override — a human confirming the actual BC
     # UOM Code for this item (looked up against BC's own Item Unit of Measure table) —
     # always wins over the blind CS/PCS keyword guess below, the same way a saved SKU
