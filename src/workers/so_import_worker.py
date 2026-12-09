@@ -223,8 +223,9 @@ def _build_line_payload(
     unit_price = net_price or _resolve_uom_field(line, pcs, "unitPricePcs", "unitPrice")
     # A saved /reconcile "Unit of Measure" override — a human confirming the actual BC
     # UOM Code for this item (looked up against BC's own Item Unit of Measure table) —
-    # always wins over the blind CS/PCS keyword guess below, the same way a saved SKU
-    # override always wins over ref_map matching in _resolve_valid_lines.
+    # always wins over the blind CS/PCS keyword guess below. (Unlike this UOM override,
+    # a saved SKU override is only a FALLBACK in _resolve_valid_lines, consulted when
+    # neither customer_ref_map nor ref_map has a match for the SKU — see there.)
     uom_code = uom_override_code or _uom_code(uom_raw)
 
     # postingGroup used to be hardcoded here as "TRADE" — BC now rejects that as
@@ -255,7 +256,8 @@ _NO_SKU_KEY = "(no SKU code, no description)".upper()
 
 
 def _resolve_valid_lines(
-    po_ref: str, lines: list, ref_map: dict[str, str], inactive_skus: set[str] | None = None
+    po_ref: str, lines: list, ref_map: dict[str, str], inactive_skus: set[str] | None = None,
+    customer_no: str | None = None, customer_ref_map: dict[tuple[str, str], str] | None = None,
 ) -> tuple[list[tuple[dict, str]], list[dict], list[dict], list[dict]]:
     """Pre-validate lines against ref_map without touching BC.
 
@@ -314,11 +316,19 @@ def _resolve_valid_lines(
 
         # A BC Item Reference match (referenceType="Customer", customerSKUCode ==
         # referenceNo) now wins first — it's a structured, auditable match straight off
-        # BC's own master data. A reconcile-page SKU link (resolvedItem — the
-        # denormalized copy rgmc-bc-api's apply_resolution_to_buffer writes onto this
-        # exact line when a human resolves its SKU group on /reconcile) is only
-        # consulted as a fallback when ref_map has nothing for this SKU.
-        item_no: str | None = ref_map.get(sku) if sku else None
+        # BC's own master data. customer_ref_map (scoped to THIS order's own customer)
+        # is checked before the flat ref_map — the same referenceNo can be a different
+        # item for a different customer (see _build_ref_map), so the customer-scoped
+        # match must win whenever one exists. A reconcile-page SKU link (resolvedItem —
+        # the denormalized copy rgmc-bc-api's apply_resolution_to_buffer writes onto
+        # this exact line when a human resolves its SKU group on /reconcile) is only
+        # consulted as a fallback when neither ref map has anything for this SKU.
+        item_no: str | None = None
+        if sku:
+            if customer_no and customer_ref_map:
+                item_no = customer_ref_map.get((customer_no.strip().upper(), sku))
+            if not item_no:
+                item_no = ref_map.get(sku)
         if item_no:
             logger.info(f"PO {po_ref} line {i}: matched BC item reference → item={item_no!r}")
         else:
@@ -510,6 +520,7 @@ def _create_order(
     customer_overrides: dict[str, dict],
     inactive_skus: set[str] | None = None,
     uom_overrides: dict[str, dict] | None = None,
+    customer_ref_map: dict[tuple[str, str], str] | None = None,
     existing_so_number: str | None = None,
     ship_to_by_legacy_code: dict[str, tuple[str, str]] | None = None,
     branch_code_by_id: dict[int, str] | None = None,
@@ -943,7 +954,9 @@ def _create_order(
     # header created in BC (so the PO ref number is visible there), just with no
     # lines — the invalid lines are reported as skipped rather than blocking the
     # whole PO from ever reaching BC.
-    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(po_ref, lines, ref_map, inactive_skus)
+    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(
+        po_ref, lines, ref_map, inactive_skus, customer_no=customer_no, customer_ref_map=customer_ref_map,
+    )
     unmatched_items: list[dict] = [
         {"sku": s["sku"], "description": s["description"], "reason": s["reason"]}
         for s in skipped_lines if s["reason"] in ("no_item_reference", "item_not_matched")
@@ -1344,6 +1357,7 @@ def _sync_order_from_cloudsql(
     sku_overrides: dict[str, dict] | None = None,
     inactive_skus: set[str] | None = None,
     uom_overrides: dict[str, dict] | None = None,
+    customer_ref_map: dict[tuple[str, str], str] | None = None,
 ) -> dict | None:
     """Backfill missing lines onto one BC sales order from Cloud SQL, using
     externalDocumentNo == poRefNumber to find it (not so_number/buffer state — this
@@ -1367,6 +1381,7 @@ def _sync_order_from_cloudsql(
         return None
     order_id: str = found.get("id", "")
     order_no: str = found.get("number", order_id)
+    customer_no: str = (found.get("sellToCustomerNo") or "").strip()
 
     existing_lines = bc_client.v2_list_sales_order_lines(order_id, company)
     existing_item_nos = {l.get("number") for l in existing_lines if l.get("number")}
@@ -1374,7 +1389,9 @@ def _sync_order_from_cloudsql(
 
     detail_rows = gcp_api_client.fetch_customerpouldetailbq(po_ref)
     _apply_sku_overrides(detail_rows, sku_overrides or {})
-    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(po_ref, detail_rows, ref_map, inactive_skus)
+    resolved_lines, skipped_lines, dropped_inactive, dropped_duplicate = _resolve_valid_lines(
+        po_ref, detail_rows, ref_map, inactive_skus, customer_no=customer_no, customer_ref_map=customer_ref_map,
+    )
 
     lines_created = 0
     already_present = 0
@@ -1570,14 +1587,14 @@ def _run_sync_from_cloudsql(
         except Exception as e:
             logger.error(f"POUL SO sync: pre-fetch item references failed (company={company!r}): {e}")
             continue
-        ref_map: dict[str, str] = _build_ref_map(item_refs)
+        ref_map, customer_ref_map = _build_ref_map(item_refs)
 
         company_headers = [h for h in headers if _resolve_bc_company(h.get("companyName", "")) == company]
         retry_headers: list[dict] = []
         for h in company_headers:
             po_ref = h.get("poRefNumber", "unknown")
             try:
-                result = _sync_order_from_cloudsql(h, company, f"cloudsql-sync:{company}", ref_map, sku_overrides, inactive_skus, uom_overrides)
+                result = _sync_order_from_cloudsql(h, company, f"cloudsql-sync:{company}", ref_map, sku_overrides, inactive_skus, uom_overrides, customer_ref_map)
                 if result is None:
                     not_found.append(po_ref)
                 else:
@@ -1592,7 +1609,7 @@ def _run_sync_from_cloudsql(
         for h in retry_headers:
             po_ref = h.get("poRefNumber", "unknown")
             try:
-                result = _sync_order_from_cloudsql(h, company, f"cloudsql-sync:{company}", ref_map, sku_overrides, inactive_skus, uom_overrides)
+                result = _sync_order_from_cloudsql(h, company, f"cloudsql-sync:{company}", ref_map, sku_overrides, inactive_skus, uom_overrides, customer_ref_map)
                 if result is None:
                     not_found.append(po_ref)
                 else:
@@ -1875,7 +1892,7 @@ def _run_backfill_from_cloudsql(
             )
             ai_lookup_names = []
         ship_to_by_code, ship_to_by_lookup_code, ship_to_by_legacy_code, ship_to_by_customer = _build_ship_to_maps(ship_tos)
-        ref_map: dict[str, str] = _build_ref_map(item_refs)
+        ref_map, customer_ref_map = _build_ref_map(item_refs)
         ai_lookup_name_map = _build_ai_lookup_name_map(ai_lookup_names)
         ai_lookup_branch_map = _build_ai_lookup_branch_map(ship_tos)
 
@@ -1925,7 +1942,8 @@ def _run_backfill_from_cloudsql(
                     h, lines, company,
                     ship_to_by_code, ship_to_by_lookup_code,
                     ref_map, location_code, branch_overrides, customer_overrides,
-                    inactive_skus=inactive_skus, uom_overrides=uom_overrides, existing_so_number=None,
+                    inactive_skus=inactive_skus, uom_overrides=uom_overrides, customer_ref_map=customer_ref_map,
+                    existing_so_number=None,
                     ship_to_by_legacy_code=ship_to_by_legacy_code, branch_code_by_id=branch_code_by_id,
                     ship_to_by_customer=ship_to_by_customer,
                     ai_lookup_name_map=ai_lookup_name_map, ai_lookup_branch_map=ai_lookup_branch_map,
@@ -2040,20 +2058,44 @@ def _single_ship_to(ship_to_by_customer: dict[str, list[tuple[str, str]]] | None
     return candidates[0] if len(candidates) == 1 else None
 
 
-def _build_ref_map(item_refs: list) -> dict[str, str]:
-    """Upper-cased referenceNo → itemNo, shared by every handler that resolves a
-    line's customerSKUCode against BC's item references.
+def _build_ref_map(item_refs: list) -> tuple[dict[str, str], dict[tuple[str, str], str]]:
+    """Returns (flat_map, customer_ref_map), both keyed off BC's Item Reference table
+    (page 50349), filtered to referenceType="Customer" only — that table also carries
+    Item/Variant/Bar Code/Vendor reference rows, any of which could share a referenceNo
+    value with an unrelated item's customer SKU code and silently resolve a line to the
+    wrong item if left unfiltered.
 
-    Filtered to referenceType="Customer" only — BC's Item Reference table (page 50349)
-    also carries Item/Variant/Bar Code/Vendor reference rows, any of which could share a
-    referenceNo value with an unrelated item's customer SKU code and silently resolve a
-    line to the wrong item if left unfiltered."""
-    return {
-        r.get("referenceNo", "").upper(): r["itemNo"]
-        for r in item_refs
+    flat_map: upper-cased referenceNo → itemNo, but ONLY for a referenceNo every
+    Customer-type row agrees on one single itemNo for. customer_ref_map: upper-cased
+    (referenceTypeNo, referenceNo) → itemNo for every row, referenceTypeNo being the BC
+    customer number this specific reference is scoped to.
+
+    The split exists because the SAME barcode/customerSKUCode can legitimately resolve
+    to a DIFFERENT item for two different customers (confirmed live 2026-12-09:
+    referenceNo "4806506520839" is itemNo VB01VA02 "VBOOST APPLE" for customer LA002 but
+    VB01VT01 "VBOOST ICED APPLE TEA" for customer ME009) — the old flat-only map just
+    silently kept whichever row came last in BC's response, which produced a real wrong-
+    item order for Lawson Philippines (LA002) on PO LPO-01591951. _resolve_valid_lines
+    now checks customer_ref_map (scoped to the order's own customer) first and only
+    falls back to flat_map when nothing matches there — a referenceNo genuinely
+    ambiguous across customers is dropped from flat_map entirely rather than guessed at,
+    the same "don't guess, fall through instead" rule _build_ai_lookup_name_map uses."""
+    customer_rows = [
+        r for r in item_refs
         if r.get("itemNo") and r.get("referenceNo")
         and (r.get("referenceType") or "").strip().lower() == "customer"
-    }
+    ]
+    by_ref: dict[str, set[str]] = {}
+    customer_ref_map: dict[tuple[str, str], str] = {}
+    for r in customer_rows:
+        ref_no = r["referenceNo"].upper()
+        item_no = r["itemNo"]
+        by_ref.setdefault(ref_no, set()).add(item_no)
+        cust_no = (r.get("referenceTypeNo") or "").strip().upper()
+        if cust_no:
+            customer_ref_map[(cust_no, ref_no)] = item_no
+    flat_map = {ref_no: next(iter(item_nos)) for ref_no, item_nos in by_ref.items() if len(item_nos) == 1}
+    return flat_map, customer_ref_map
 
 
 def _normalize_lookup_text(value: str | None) -> str:
@@ -2106,7 +2148,7 @@ def _process_one_order(
     branch_overrides, customer_overrides, inactive_skus, uom_overrides,
     ship_to_by_legacy_code, branch_code_by_id, ship_to_by_customer,
     notify: dict | None, run_id: str | None, record_history: bool,
-    ai_lookup_name_map=None, ai_lookup_branch_map=None,
+    ai_lookup_name_map=None, ai_lookup_branch_map=None, customer_ref_map=None,
 ) -> dict:
     """One order's full BC-creation + buffer/status/history bookkeeping — factored
     out of _run_batch's main loop so a ThreadPoolExecutor can run orders concurrently
@@ -2134,7 +2176,8 @@ def _process_one_order(
             header, lines, company,
             ship_to_by_code, ship_to_by_lookup_code,
             ref_map, location_code, branch_overrides, customer_overrides,
-            inactive_skus=inactive_skus, uom_overrides=uom_overrides, existing_so_number=so_number,
+            inactive_skus=inactive_skus, uom_overrides=uom_overrides, customer_ref_map=customer_ref_map,
+            existing_so_number=so_number,
             ship_to_by_legacy_code=ship_to_by_legacy_code, branch_code_by_id=branch_code_by_id,
             ship_to_by_customer=ship_to_by_customer,
             ai_lookup_name_map=ai_lookup_name_map, ai_lookup_branch_map=ai_lookup_branch_map,
@@ -2292,7 +2335,7 @@ def _run_batch(
         ai_lookup_names = []
 
     ship_to_by_code, ship_to_by_lookup_code, ship_to_by_legacy_code, ship_to_by_customer = _build_ship_to_maps(ship_tos)
-    ref_map: dict[str, str] = _build_ref_map(item_refs)
+    ref_map, customer_ref_map = _build_ref_map(item_refs)
     ai_lookup_name_map = _build_ai_lookup_name_map(ai_lookup_names)
     ai_lookup_branch_map = _build_ai_lookup_branch_map(ship_tos)
     location_code: str = config.POUL_SO_DEFAULT_LOCATION
@@ -2469,7 +2512,7 @@ def _run_batch(
                 branch_overrides, customer_overrides, inactive_skus, uom_overrides,
                 ship_to_by_legacy_code, branch_code_by_id, ship_to_by_customer,
                 notify, run_id, record_history,
-                ai_lookup_name_map, ai_lookup_branch_map,
+                ai_lookup_name_map, ai_lookup_branch_map, customer_ref_map,
             ),
             all_orders,
         ))
