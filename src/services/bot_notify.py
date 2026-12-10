@@ -137,6 +137,17 @@ def notify_bridge_run(
     threading.Thread(target=_post, args=("po-upload-trigger", body), daemon=True).start()
 
 
+def notify_uploads_today(report: dict) -> None:
+    """Teams counterpart to so_import_worker.py's daily upload check
+    (_run_daily_upload_check / _send_daily_upload_check_notification) — same report,
+    routed to channels subscribed via `subscribe po-uploads-today` (or `po-all`), a
+    separate flag from notify_po_bc/notify_po_buffer since this is a once-a-day digest,
+    not a per-run batch outcome.
+    """
+    body = {"event": "po.uploads_today", **report}
+    threading.Thread(target=_post, args=("po-uploads-today", body), daemon=True).start()
+
+
 def notify_po_unmatched(
     successes: list[dict],
     company: str,

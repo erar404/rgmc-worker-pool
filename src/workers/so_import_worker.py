@@ -66,6 +66,22 @@ path because a large file's BigQuery lookups can take several minutes:
   (see retrigger_client.py) and records each outcome into bridge_handoff_history_{env}
   via record_single_handoff, same as sbic-manual-trigger-page's own retrigger routes.
 
+An eighth message type is a read-only daily audit, not a handoff action — published by
+Cloud Scheduler (6am Asia/Manila) straight to this worker's own topic, no gcp-api
+involved:
+  { "type": "poul-so-uploads-today" }
+  Reads every int_document_ai row extracted since yesterday 00:00 (Asia/Manila)
+  through now, and for each BC-valid company (config.BC_HANDOFF_COMPANY_MAP) checks
+  each PO ref against BC (externalDocumentNo) and, if missing there, the so_buffer
+  Firestore collection — same three buckets (in BC / buffered / not yet processed at
+  all) _enrich_document_ai_status and _enrich_buffer_status already compute for the
+  Upload Dashboard's BigQuery Lookup tab, just run on a schedule instead of on demand.
+  Companies with no BC company configured at all (e.g. MTC) are reported as their own
+  "permanently pending by design" bucket, never counted as failures. Emails
+  DEVELOPER_EMAIL (send_mail.notify_warning/notify_success) and posts a Teams card via
+  bot_notify.notify_uploads_today — subscribe in Teams with `subscribe po-uploads-today`
+  (or `po-all`).
+
 Processing per batch message:
   1. Resolve BC company from the first order's companyName.
   2. Pre-fetch all BC ship-to addresses and item references ONCE for the batch.
@@ -81,12 +97,15 @@ import logging
 import re
 import time
 from concurrent.futures import ThreadPoolExecutor
-from datetime import datetime
+from datetime import datetime, timedelta
+from zoneinfo import ZoneInfo
 
 from google.cloud import pubsub_v1
 
 from src import config
 from src.services import bc_client, gcp_api_client, sbic_db, shipto_fix_history, shipto_fixes, so_buffer, so_buffer_history, so_buffer_overrides, reprocess_status
+from src.services.bc_direct_handoff import is_bc_valid_company
+from src.services.bq_read import read_gbq_with_timeout
 from src.services.bridge_handoff_history import update_bc_status, record_single_handoff
 from src.services import retrigger_client
 from src.services.send_mail import notify_error, notify_success, notify_warning
@@ -2722,6 +2741,141 @@ def _run_retrigger_file(
     return True, summary
 
 
+_DAILY_CHECK_BC_FILTER_CHUNK = 50  # OData $filter OR-chain batch size — see _run_daily_upload_check
+
+
+def _run_daily_upload_check() -> dict:
+    """int_document_ai rows extracted since yesterday 00:00 (Asia/Manila) through now,
+    cross-checked against BC (externalDocumentNo) and, for anything missing there, the
+    so_buffer Firestore collection. Same three-bucket shape (in BC / buffered / not yet
+    processed at all) sbic-manual-trigger-page's own BigQuery Lookup tab computes via
+    _enrich_document_ai_status/_enrich_buffer_status — this just runs it on a schedule
+    instead of on demand, so a stuck PO is caught the next morning instead of only when
+    someone happens to search for it.
+
+    shortcut: created_at is compared as a naive '%Y-%m-%d %H:%M:%S' string, same as
+    every other int_document_ai read in bigquery_bridge.py — if that column is ever
+    confirmed to be UTC rather than already Manila-local, shift window_start/now by
+    Manila's UTC+8 offset. Not correcting for this now: the window already overlaps
+    the prior run by a full day, so a PO near the midnight boundary is still caught by
+    the next day's run even if missed by this one.
+    """
+    manila_tz = ZoneInfo("Asia/Manila")
+    now = datetime.now(manila_tz)
+    window_start = (now - timedelta(days=1)).replace(hour=0, minute=0, second=0, microsecond=0)
+
+    query = (
+        "SELECT po_ref_number, company_name, customer_name, created_at "
+        f"FROM `{config.BIGQUERY_DATASET_ID}.int_document_ai` "
+        f"WHERE created_at >= '{window_start.strftime('%Y-%m-%d %H:%M:%S')}'"
+    )
+    df = read_gbq_with_timeout(query, project_id=config.BIGQUERY_PROJECT_ID, dialect="standard", timeout=300)
+    rows = df.to_dict("records")
+
+    by_company: dict[str, list[dict]] = {}
+    for r in rows:
+        by_company.setdefault(r.get("company_name") or "(blank)", []).append(r)
+
+    company_results = []
+    for company_name, company_rows in by_company.items():
+        po_refs = sorted({r["po_ref_number"] for r in company_rows if r.get("po_ref_number")})
+        customer_by_ref = {r["po_ref_number"]: r.get("customer_name", "") for r in company_rows}
+
+        if not is_bc_valid_company(company_name):
+            # No BC company configured for this source company (e.g. MTC) — every ref
+            # is permanently stuck at bc_status "pending" by design, not a failure.
+            company_results.append({
+                "company_name": company_name, "bc_company": None, "total": len(po_refs),
+                "in_bc": 0, "buffered": 0, "not_yet_processed": len(po_refs),
+                "buffered_pos": [], "not_yet_processed_pos": [],
+            })
+            continue
+
+        bc_company = _resolve_bc_company(company_name)
+
+        in_bc_refs: set[str] = set()
+        for i in range(0, len(po_refs), _DAILY_CHECK_BC_FILTER_CHUNK):
+            chunk = po_refs[i:i + _DAILY_CHECK_BC_FILTER_CHUNK]
+            safe_refs = [r.replace("'", "''") for r in chunk]
+            odata_filter = " or ".join(f"externalDocumentNo eq '{r}'" for r in safe_refs)
+            try:
+                records = bc_client.v2_list_records_by_filter("salesOrders", odata_filter, bc_company)
+                in_bc_refs.update(rec.get("externalDocumentNo") for rec in records if rec.get("externalDocumentNo"))
+            except Exception as exc:
+                logger.warning(f"daily upload check: BC existence check failed for {company_name!r} chunk: {exc}")
+
+        buffer_by_ref = {
+            (data.get("header") or {}).get("poRefNumber"): data
+            for _, data in so_buffer.get_buffered_orders(bc_company)
+        }
+
+        buffered_pos = []
+        not_yet_processed_pos = []
+        for ref in po_refs:
+            if ref in in_bc_refs:
+                continue
+            doc = buffer_by_ref.get(ref)
+            if doc:
+                buffered_pos.append({
+                    "po_ref": ref,
+                    "customer_name": customer_by_ref.get(ref, ""),
+                    "last_error": doc.get("last_error") or "(no error recorded)",
+                })
+            else:
+                not_yet_processed_pos.append(ref)
+
+        company_results.append({
+            "company_name": company_name, "bc_company": bc_company, "total": len(po_refs),
+            "in_bc": len(po_refs) - len(buffered_pos) - len(not_yet_processed_pos),
+            "buffered": len(buffered_pos), "not_yet_processed": len(not_yet_processed_pos),
+            "buffered_pos": buffered_pos, "not_yet_processed_pos": not_yet_processed_pos,
+        })
+
+    return {
+        "date_from": window_start.isoformat(), "date_to": now.isoformat(),
+        "companies": company_results,
+    }
+
+
+def _send_daily_upload_check_notification(report: dict) -> None:
+    """Email (send_mail) + Teams card (bot_notify) for one _run_daily_upload_check
+    result. Uses send_mail's '-----\\nTITLE\\n-----' section convention (_render_detail)
+    so BUFFERED/NOT YET PROCESSED per company render as their own bordered blocks
+    instead of one giant <pre> blob."""
+    companies = report["companies"]
+    bc_companies = [c for c in companies if c["bc_company"]]
+    needs_attention = any(c["buffered"] or c["not_yet_processed"] for c in bc_companies)
+
+    summary_lines = [f"Window: {report['date_from']} to {report['date_to']}", ""]
+    for c in companies:
+        if c["bc_company"] is None:
+            summary_lines.append(
+                f"{c['company_name']}: {c['total']} PO(s) — no BC company configured, permanently pending by design."
+            )
+        else:
+            summary_lines.append(
+                f"{c['company_name']} ({c['bc_company']}): {c['total']} total — "
+                f"{c['in_bc']} in BC, {c['buffered']} buffered, {c['not_yet_processed']} not yet processed."
+            )
+
+    detail_parts = ["\n".join(summary_lines)]
+    for c in bc_companies:
+        if c["buffered_pos"]:
+            body = "\n".join(f"{p['po_ref']} ({p['customer_name']}): {p['last_error']}" for p in c["buffered_pos"])
+            detail_parts.append(f"-----\nBUFFERED — {c['company_name']}\n-----\n{body}")
+        if c["not_yet_processed_pos"]:
+            body = "\n".join(c["not_yet_processed_pos"])
+            detail_parts.append(f"-----\nNOT YET PROCESSED — {c['company_name']}\n-----\n{body}")
+
+    detail = "\n\n".join(detail_parts)
+    title = f"POUL SO Daily Upload Check — {report['date_to'][:10]}"
+    if needs_attention:
+        notify_warning(module="poul_so_import", title=title, detail=detail)
+    else:
+        notify_success(module="poul_so_import", title=title, detail=detail)
+    bot_notify.notify_uploads_today(report)
+
+
 def _process(message: pubsub_v1.subscriber.message.Message) -> None:
     # ── Parse ─────────────────────────────────────────────────────────────────
     try:
@@ -2921,6 +3075,22 @@ def _process(message: pubsub_v1.subscriber.message.Message) -> None:
             message.ack()
         else:
             message.nack()
+        return
+
+    if msg_type == "poul-so-uploads-today":
+        # Read-only daily audit (Cloud Scheduler, 6am Asia/Manila) — never nacks for
+        # redelivery on a per-company check failure, only on a hard crash before any
+        # report could be sent at all, same as every other handler's crash path.
+        logger.info("POUL SO: daily upload check triggered")
+        try:
+            report = _run_daily_upload_check()
+            _send_daily_upload_check_notification(report)
+        except Exception as exc:
+            logger.error(f"POUL SO: daily upload check crashed: {exc}")
+            notify_error(module="poul_so_import", title="POUL SO Daily Upload Check — hard error", detail=str(exc))
+            message.nack()
+            return
+        message.ack()
         return
 
     if msg_type == "poul-so-import-batch":
