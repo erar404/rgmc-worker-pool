@@ -656,6 +656,12 @@ def _create_order(
                 f"(company={company!r}) — buffering for retry"
             )
         order_id: str = found.get("id", "")
+        # customer_no is normally set by the fresh-order resolution cascade below (the
+        # `else` branch) — resuming an existing order skips that entirely, so it must be
+        # set here too, or the _resolve_valid_lines call after this if/else (shared by
+        # both branches) hits UnboundLocalError. Mirrors _sync_order_from_cloudsql's
+        # identical read of an already-found order's own customer.
+        customer_no: str = (found.get("sellToCustomerNo") or "").strip()
         # New lines must continue past whatever's already on the order — base_line_no
         # stays 0 (first new line gets 10000) only for a brand-new header below.
         existing_lines = bc_client.v2_list_sales_order_lines(order_id, company)
@@ -2809,10 +2815,12 @@ def _run_daily_upload_check() -> dict:
             for _, data in so_buffer.get_buffered_orders(bc_company)
         }
 
+        in_bc_pos = []
         buffered_pos = []
         not_yet_processed_pos = []
         for ref in po_refs:
             if ref in in_bc_refs:
+                in_bc_pos.append({"po_ref": ref, "customer_name": customer_by_ref.get(ref, "")})
                 continue
             doc = buffer_by_ref.get(ref)
             if doc:
@@ -2828,7 +2836,7 @@ def _run_daily_upload_check() -> dict:
             "company_name": company_name, "bc_company": bc_company, "total": len(po_refs),
             "in_bc": len(po_refs) - len(buffered_pos) - len(not_yet_processed_pos),
             "buffered": len(buffered_pos), "not_yet_processed": len(not_yet_processed_pos),
-            "buffered_pos": buffered_pos, "not_yet_processed_pos": not_yet_processed_pos,
+            "in_bc_pos": in_bc_pos, "buffered_pos": buffered_pos, "not_yet_processed_pos": not_yet_processed_pos,
         })
 
     return {
@@ -2860,6 +2868,9 @@ def _send_daily_upload_check_notification(report: dict) -> None:
 
     detail_parts = ["\n".join(summary_lines)]
     for c in bc_companies:
+        if c["in_bc_pos"]:
+            body = "\n".join(f"{p['po_ref']} ({p['customer_name']})" for p in c["in_bc_pos"])
+            detail_parts.append(f"-----\nIN BC — {c['company_name']}\n-----\n{body}")
         if c["buffered_pos"]:
             body = "\n".join(f"{p['po_ref']} ({p['customer_name']}): {p['last_error']}" for p in c["buffered_pos"])
             detail_parts.append(f"-----\nBUFFERED — {c['company_name']}\n-----\n{body}")
