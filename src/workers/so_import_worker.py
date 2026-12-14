@@ -139,6 +139,10 @@ _BC_COMPANY_ID_MAP: dict[str, int] = {"SBIC": 6, "MTC": 12}
 # (case-insensitive), treat the line as Piece/Pcs and use poQtyPcs / unitPricePcs.
 _PCS_KEYWORDS = ("pcs", "piece", "pc/s")
 
+# BC's actual registered Unit of Measure Code for this item family is "PAD/S" (with the
+# slash) -- bare "PADS" is rejected the same way bare "PCS" was (see _uom_code).
+_PADS_KEYWORDS = ("pads", "pad/s")
+
 
 def _resolve_bc_company(src_company_name: str) -> str:
     upper = (src_company_name or "").upper()
@@ -153,8 +157,19 @@ def _is_pcs(uom_raw: str) -> bool:
     return any(kw in lower for kw in _PCS_KEYWORDS)
 
 
+def _is_pads(uom_raw: str) -> bool:
+    lower = (uom_raw or "").lower().strip()
+    return any(kw in lower for kw in _PADS_KEYWORDS)
+
+
 def _uom_code(uom_raw: str) -> str:
-    return "PCS" if _is_pcs(uom_raw) else "CS"
+    # BC's registered codes carry the slash ("PC/S", "PAD/S") -- a bare "PCS"/"PADS"
+    # 400s with "Unit of Measure Code 'X' does not exist in 'Item Unit of Measure'".
+    if _is_pcs(uom_raw):
+        return "PC/S"
+    if _is_pads(uom_raw):
+        return "PAD/S"
+    return "CS"
 
 
 def _uom_override_key(item_no: str, uom_raw: str) -> str:
