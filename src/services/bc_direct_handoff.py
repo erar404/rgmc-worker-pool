@@ -116,6 +116,23 @@ def _resolve_null_date(raw_date) -> date:
     return parsed
 
 
+def _resolve_cancellation_date(raw_date, po_date: date) -> date:
+    """int_document_ai's real cancellation_date column (renamed to cancellationDate by
+    mappings_bridge.py) when present and not the 1900 null-sentinel -- this is what
+    _build_header_payload sends on to BC as Sales Header's Promised Delivery Date, so a
+    real source value must survive this far instead of being silently replaced. Falls
+    back to the previous blanket default (po_date + 1 day) only when BigQuery gave
+    nothing usable, same as _resolve_null_date's own sentinel handling."""
+    if raw_date:
+        try:
+            parsed = date.fromisoformat(str(raw_date)[:10])
+            if parsed not in (_NULL_DATE, _NULL_DATE_ALT):
+                return parsed
+        except ValueError:
+            pass
+    return po_date + timedelta(days=1)
+
+
 def _existing_customer_po_refs(connection, po_refs: list[str]) -> set[tuple[int, str]]:
     """(customerId, poRefNumber) pairs already in CustomerPOUL, regardless of which
     path put them there (this one, or the trigger) -- the dedup check, so this running
@@ -212,6 +229,7 @@ def _resolve_header(connection, h: dict) -> dict:
         ).fetchone()
         warehouse_id = wh_row[0] if wh_row else -1
 
+    po_date = _resolve_null_date(h.get("poDate"))
     return {
         **h,
         "companyId": company_id,
@@ -220,8 +238,9 @@ def _resolve_header(connection, h: dict) -> dict:
         "customerBranchId": branch_id,
         "warehouseId": warehouse_id,
         "customerBranchLookUpCode": branch_lookup_code,
-        "poDate": _resolve_null_date(h.get("poDate")),
+        "poDate": po_date,
         "deliveryDate": _resolve_null_date(h.get("deliveryDate")) if h.get("deliveryDate") else None,
+        "cancellationDate": _resolve_cancellation_date(h.get("cancellationDate"), po_date),
     }
 
 
@@ -284,7 +303,7 @@ def _insert(connection, headers: list[dict], details_by_ref: dict[str, list[dict
                 "poRefNumber": po_ref,
                 "poDate": h["poDate"],
                 "deliveryDate": h["deliveryDate"] or h["poDate"],
-                "cancellationDate": h["poDate"] + timedelta(days=1),
+                "cancellationDate": h["cancellationDate"],
                 "customerBranchId": h["customerBranchId"],
                 "customerBranchName": (h.get("customerBranchName") or "").strip().upper(),
                 "customerBranchLookUpCode": h["customerBranchLookUpCode"],

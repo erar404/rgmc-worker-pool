@@ -216,7 +216,7 @@ def _build_header_payload(
         "orderDate": header.get("poDate") or "",
         "postingDate": header.get("poDate") or "",
         "shipmentDate": header.get("deliveryDate") or "",
-        "dueDate": header.get("cancellationDate") or "",
+        "promisedDeliveryDate": header.get("cancellationDate") or "",
         "postingDescription": (header.get("remark") or "")[:100],
         "submittedBy": _SUBMITTED_BY,
     }
