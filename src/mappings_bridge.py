@@ -39,6 +39,10 @@ table_mappings = {
         },
         'customerpouldetailbq': {
             'po_ref_number': 'poRefNumber',
+            # Added 2026-12-16: int_document_ai_detail (BigQuery) started returning this
+            # column ~2026-12-15, which CustomerPOULDetailBQ (MSSQL) didn't have — see
+            # sql/add_customerpouldetailbq_companyname.sql for the matching ALTER TABLE.
+            'company_name': 'companyName',
             'customer_name': 'customerName',
             'customer_branch_name': 'customerBranchName',
             'po_date': 'poDate',
@@ -98,15 +102,6 @@ ignore_columns = {
         'customerpouldetailbq': [
             'file_name',
             'page_index',
-            # int_document_ai_detail (BigQuery, owned by the separate dbt project —
-            # see __get_bigquery_data's docstring) started returning this column
-            # ~2026-12-15; CustomerPOULDetailBQ (MSSQL) has no matching column, so
-            # every customerpoul batch insert since then 400'd with "Invalid column
-            # name 'company_name'" (__rename_columns only renames/drops columns it
-            # knows about — SELECT * means a new upstream column flows straight
-            # through otherwise). The header table (customerpoulbq) genuinely has
-            # and needs company_name — this only drops it from the detail rows.
-            'company_name',
         ],
         'customerradetailbq': [
             'md5_hash'
