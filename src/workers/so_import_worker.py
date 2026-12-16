@@ -231,6 +231,11 @@ def _build_header_payload(
         "orderDate": header.get("poDate") or "",
         "postingDate": header.get("poDate") or "",
         "shipmentDate": header.get("deliveryDate") or "",
+        # Requires RGMC_ERAR_AL's RGMCSalesOrderAPIv2.Page.al to publish
+        # "promisedDeliveryDate" (added there, not yet deployed as of this commit) —
+        # deploy that AL extension update before this reaches production, or every
+        # header create 400s again (BC 400'd on this exact key until the field
+        # existed on the page).
         "promisedDeliveryDate": header.get("cancellationDate") or "",
         "postingDescription": (header.get("remark") or "")[:100],
         "submittedBy": _SUBMITTED_BY,
